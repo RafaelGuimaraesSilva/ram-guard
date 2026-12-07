@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# ram: roda tarefa pesada sem estourar a memória da máquina.
+#   ram status                    memória agora, pressão, maiores processos, fila
+#   ram medidas                   pico medido de cada tarefa (do log)
+#   ram run <rótulo> -- <cmd...>  espera caber, enfileira se pesada, limita e mede
+set -u
+DIR="$HOME/.cache/ram-guard"; LOG="$DIR/ram.log"; LOCK="$DIR/ram.lock"
+RESERVA=${RAM_RESERVA:-1500}      # MB que ficam para o desktop e as sessões
+PESADA=${RAM_PESADA:-2000}        # a partir daqui a tarefa entra na fila única
+PADRAO=${RAM_PADRAO:-6000}        # estimativa de tarefa nunca medida
+ESPERA=${RAM_ESPERA:-1800}        # s esperando memória antes de desistir
+mkdir -p "$DIR"; touch "$LOG"
+disp() { awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
+total() { awk '/MemTotal/{print int($2/1024)}' /proc/meminfo; }
+pico() { awk -F'\t' -v r="$1" '$2==r && $3>m{m=$3} END{print m+0}' "$LOG"; }
+
+case "${1:-}" in
+status)
+  free -m; echo; echo "pressão: $(grep some /proc/pressure/memory)"
+  echo; ps -eo rss,etimes,args --sort=-rss | awk 'NR>1&&NR<=9{printf "%6d MB %6ds %s\n",$1/1024,$2,substr($0,index($0,$3),90)}'
+  echo; echo "fila: $(pgrep -fc 'ram run ' || true) processo(s) ram run; trava $(flock -n "$LOCK" true && echo livre || echo ocupada)" ;;
+medidas)
+  printf "%-22s %8s %6s %5s\n" tarefa "pico MB" seg n
+  awk -F'\t' '{n[$2]++; if($3>m[$2])m[$2]=$3; s[$2]+=$4} END{for(k in n)printf "%-22s %8d %6d %5d\n",k,m[k],s[k]/n[k],n[k]}' "$LOG" | sort -k2 -n -r ;;
+run)
+  rot="${2:?rótulo}"; shift 2; [ "${1:-}" = "--" ] && shift
+  prec=$(pico "$rot"); [ "$prec" -gt 0 ] && prec=$((prec*12/10)) || prec=$PADRAO
+  teto=$(( $(total) - 3000 )); [ "$prec" -gt "$teto" ] && prec=$teto
+  if [ "$prec" -ge "$PESADA" ]; then exec 9>"$LOCK"; flock -n 9 || { echo "ram: $rot na fila (outra tarefa pesada rodando)" >&2; flock 9; }; fi
+  t0=$SECONDS
+  while [ "$(disp)" -lt $((prec+RESERVA)) ]; do
+    [ $((SECONDS-t0)) -ge "$ESPERA" ] && { echo "ram: $rot precisa de ~${prec} MB + ${RESERVA} de reserva, há $(disp). Desisti após ${ESPERA}s; rode 'ram status'." >&2; exit 75; }
+    sleep 10
+  done
+  echo "ram: $rot estimado ${prec} MB, disponível $(disp) MB, teto ${teto} MB" >&2
+  export RAM_PICO=$(mktemp); ini=$SECONDS
+  systemd-run --user --scope -q -p MemoryMax="${teto}M" -p MemorySwapMax=0 -- bash -c '
+    "$@"; rc=$?
+    cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
+    echo $(( $(cat "$cg/memory.peak" 2>/dev/null || echo 0) / 1048576 )) > "$RAM_PICO"
+    exit $rc' _ "$@" 9>&- ; rc=$?
+  RAM_PICO_V=$(cat "${RAM_PICO:-/dev/null}" 2>/dev/null || echo 0)
+  printf '%s\t%s\t%s\t%s\t%s\n' "$(date +%F\ %T)" "$rot" "${RAM_PICO_V:-0}" "$((SECONDS-ini))" "$rc" >> "$LOG"
+  echo "ram: $rot pico ${RAM_PICO_V} MB em $((SECONDS-ini))s, saída $rc" >&2
+  [ "$rc" = 137 ] && echo "ram: morto pelo teto de memória (${teto} MB), não pela máquina." >&2
+  exit $rc ;;
+*) sed -n 2,5p "$0" ;;
+esac
